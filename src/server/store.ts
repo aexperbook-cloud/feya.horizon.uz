@@ -17,8 +17,11 @@ export interface PersistedStore extends CrmDatabaseState {
   credentials: StoredStaffCredential[];
 }
 
-const DATA_DIR = path.resolve(process.cwd(), 'data');
+const SEED_DATA_DIR = path.resolve(process.cwd(), 'data');
+const IS_SERVERLESS_ENV = Boolean(process.env.VERCEL || process.env.AWS_LAMBDA_FUNCTION_NAME);
+const DATA_DIR = IS_SERVERLESS_ENV ? path.resolve('/tmp', 'feya-crm-data') : SEED_DATA_DIR;
 const STORE_PATH = path.resolve(DATA_DIR, 'crm-store.json');
+const SEED_STORE_PATH = path.resolve(SEED_DATA_DIR, 'crm-store.json');
 
 export function hashPassword(password: string, existingSalt?: string): { salt: string; hash: string } {
   const salt = existingSalt || crypto.randomBytes(16).toString('hex');
@@ -942,11 +945,17 @@ let cachedStore: PersistedStore | null = null;
 export function loadStore(): PersistedStore {
   fs.mkdirSync(DATA_DIR, { recursive: true });
   if (cachedStore) return cachedStore;
-  if (fs.existsSync(STORE_PATH)) {
+  const sourcePath = fs.existsSync(STORE_PATH)
+    ? STORE_PATH
+    : IS_SERVERLESS_ENV && fs.existsSync(SEED_STORE_PATH)
+      ? SEED_STORE_PATH
+      : '';
+
+  if (sourcePath) {
     try {
-      const raw = fs.readFileSync(STORE_PATH, 'utf8');
+      const raw = fs.readFileSync(sourcePath, 'utf8');
       cachedStore = JSON.parse(raw) as PersistedStore;
-      let needsSave = false;
+      let needsSave = sourcePath !== STORE_PATH;
       if (!Array.isArray(cachedStore.voiceRecordings)) {
         cachedStore.voiceRecordings = [];
         needsSave = true;
@@ -1042,10 +1051,14 @@ export function loadStore(): PersistedStore {
 
 export function saveStore(store: PersistedStore): void {
   cachedStore = store;
-  fs.mkdirSync(DATA_DIR, { recursive: true });
-  const tmpPath = `${STORE_PATH}.tmp`;
-  fs.writeFileSync(tmpPath, JSON.stringify(store, null, 2), 'utf8');
-  fs.renameSync(tmpPath, STORE_PATH);
+  try {
+    fs.mkdirSync(DATA_DIR, { recursive: true });
+    const tmpPath = `${STORE_PATH}.tmp`;
+    fs.writeFileSync(tmpPath, JSON.stringify(store, null, 2), 'utf8');
+    fs.renameSync(tmpPath, STORE_PATH);
+  } catch (err) {
+    console.warn('Could not persist store to disk (running in memory):', err);
+  }
 }
 
 export function newId(prefix: string): string {

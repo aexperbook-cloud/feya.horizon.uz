@@ -8560,6 +8560,16 @@
   ],
   "auditLogs": [
     {
+      "id": "aud_3ed0601e4ee8",
+      "actorId": "st_super",
+      "actorName": "Feya Super Admin",
+      "actorRole": "super_admin",
+      "action": "LOGIN",
+      "entity": "auth",
+      "summary": "Feya Super Admin tizimga kirdi",
+      "createdAt": "2026-12-14T10:30:52.907Z"
+    },
+    {
       "id": "aud_bea76ec0c911",
       "actorId": "st_super",
       "actorName": "Feya Super Admin",

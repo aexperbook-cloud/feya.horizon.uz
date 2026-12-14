@@ -5,7 +5,6 @@ import path from 'node:path';
 import dotenv from 'dotenv';
 import express, { type NextFunction, type Request, type Response } from 'express';
 import rateLimit from 'express-rate-limit';
-import { createServer as createViteServer } from 'vite';
 import { GoogleGenAI, Type, type GenerateContentParameters, type GenerateContentResponse } from '@google/genai';
 import { adminAuth } from './src/lib/firebase-admin.ts';
 import {
@@ -97,8 +96,10 @@ import type {
 dotenv.config();
 
 const PORT = Number(process.env.PORT || 3000);
-const SESSION_SECRET = process.env.SESSION_SECRET || crypto.randomBytes(32).toString('hex');
-const UPLOADS_DIR = path.resolve(process.cwd(), 'public', 'uploads');
+const IS_SERVERLESS_RUNTIME = Boolean(process.env.VERCEL || process.env.AWS_LAMBDA_FUNCTION_NAME);
+const UPLOADS_DIR = IS_SERVERLESS_RUNTIME
+  ? path.resolve('/tmp', 'feya-uploads')
+  : path.resolve(process.cwd(), 'public', 'uploads');
 const AUDIO_UPLOADS_DIR = path.resolve(UPLOADS_DIR, 'audio');
 
 function createGeminiClient(apiKey: string, apiVersion?: string): GoogleGenAI {
@@ -165,9 +166,28 @@ interface AuthedRequest extends Request {
   staffUser?: StaffUser;
 }
 
+let cachedFallbackSecret = '';
+function getSessionSecret(): string {
+  if (process.env.SESSION_SECRET?.trim()) {
+    return process.env.SESSION_SECRET.trim();
+  }
+  if (!cachedFallbackSecret) {
+    try {
+      const superHash = loadStore().credentials?.[0]?.passwordHash || 'feya-crm-seed';
+      cachedFallbackSecret = crypto
+        .createHmac('sha256', 'feya_crm_session_v2')
+        .update(superHash)
+        .digest('hex');
+    } catch {
+      cachedFallbackSecret = crypto.randomBytes(32).toString('hex');
+    }
+  }
+  return cachedFallbackSecret;
+}
+
 function signSessionToken(payload: SessionPayload): string {
   const encoded = Buffer.from(JSON.stringify(payload), 'utf8').toString('base64url');
-  const sig = crypto.createHmac('sha256', SESSION_SECRET).update(encoded).digest('base64url');
+  const sig = crypto.createHmac('sha256', getSessionSecret()).update(encoded).digest('base64url');
   return `${encoded}.${sig}`;
 }
 
@@ -175,7 +195,7 @@ function verifySessionToken(token: string): SessionPayload | null {
   const parts = token.split('.');
   if (parts.length !== 2) return null;
   const [encoded, sig] = parts;
-  const expected = crypto.createHmac('sha256', SESSION_SECRET).update(encoded).digest('base64url');
+  const expected = crypto.createHmac('sha256', getSessionSecret()).update(encoded).digest('base64url');
   const a = Buffer.from(sig);
   const b = Buffer.from(expected);
   if (a.length !== b.length || !crypto.timingSafeEqual(a, b)) return null;
@@ -421,13 +441,16 @@ function requireStaff(permission?: Permission) {
   };
 }
 
-async function startServer() {
+export function createApiApp(): express.Express {
   const app = express();
-  const httpServer = http.createServer(app);
   app.set('trust proxy', 1);
   app.use(express.json({ limit: '16mb' }));
-  fs.mkdirSync(UPLOADS_DIR, { recursive: true });
-  fs.mkdirSync(AUDIO_UPLOADS_DIR, { recursive: true });
+  try {
+    fs.mkdirSync(UPLOADS_DIR, { recursive: true });
+    fs.mkdirSync(AUDIO_UPLOADS_DIR, { recursive: true });
+  } catch (err) {
+    console.warn('Could not initialize uploads directory:', err);
+  }
   app.use('/uploads', express.static(UPLOADS_DIR));
 
   const authLimiter = rateLimit({
@@ -5074,6 +5097,20 @@ async function startServer() {
     res.json({ tour: publicQuote });
   });
 
+  // --- SEO ROBOTS & SITEMAP ---
+  const seoBaseUrl = (process.env.APP_URL || 'https://feyabusinesscrm.uz').replace(/\/+$/, '');
+  app.get('/robots.txt', (_req, res) => {
+    res.type('text/plain').send(
+      `User-agent: *\nAllow: /\nDisallow: /api/\nDisallow: /uploads/\n\nSitemap: ${seoBaseUrl}/sitemap.xml\n`,
+    );
+  });
+
+  app.get('/sitemap.xml', (_req, res) => {
+    res.type('application/xml').send(
+      `<?xml version="1.0" encoding="UTF-8"?>\n<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">\n  <url>\n    <loc>${seoBaseUrl}/</loc>\n    <changefreq>daily</changefreq>\n    <priority>1.0</priority>\n  </url>\n  <url>\n    <loc>${seoBaseUrl}/?portal=client</loc>\n    <changefreq>weekly</changefreq>\n    <priority>0.8</priority>\n  </url>\n</urlset>\n`,
+    );
+  });
+
   // --- JSON 404 & ERROR HANDLERS FOR /api ---
   app.use('/api', (_req, res) => {
     res.status(404).json({ error: 'API yo‘li topilmadi' });
@@ -5099,22 +5136,16 @@ async function startServer() {
     res.status(status).send('Server xatoligi');
   });
 
-  // --- SEO ROBOTS & SITEMAP ---
-  const seoBaseUrl = (process.env.APP_URL || 'https://feyabusinesscrm.uz').replace(/\/+$/, '');
-  app.get('/robots.txt', (_req, res) => {
-    res.type('text/plain').send(
-      `User-agent: *\nAllow: /\nDisallow: /api/\nDisallow: /uploads/\n\nSitemap: ${seoBaseUrl}/sitemap.xml\n`,
-    );
-  });
+  return app;
+}
 
-  app.get('/sitemap.xml', (_req, res) => {
-    res.type('application/xml').send(
-      `<?xml version="1.0" encoding="UTF-8"?>\n<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">\n  <url>\n    <loc>${seoBaseUrl}/</loc>\n    <changefreq>daily</changefreq>\n    <priority>1.0</priority>\n  </url>\n  <url>\n    <loc>${seoBaseUrl}/?portal=client</loc>\n    <changefreq>weekly</changefreq>\n    <priority>0.8</priority>\n  </url>\n</urlset>\n`,
-    );
-  });
+async function startServer() {
+  const app = createApiApp();
+  const httpServer = http.createServer(app);
 
   // --- VITE / STATIC SERVING ---
   if (process.env.NODE_ENV !== 'production') {
+    const { createServer: createViteServer } = await import('vite');
     const vite = await createViteServer({
       server: {
         middlewareMode: true,
@@ -5136,7 +5167,9 @@ async function startServer() {
   });
 }
 
-startServer().catch((err) => {
-  console.error('Failed to start server:', err);
-  process.exit(1);
-});
+if (!IS_SERVERLESS_RUNTIME) {
+  startServer().catch((err) => {
+    console.error('Failed to start server:', err);
+    process.exit(1);
+  });
+}
